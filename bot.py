@@ -92,7 +92,7 @@ def parse_headers(text: str) -> dict[str, str]:
         name, value = name.strip(), value.strip()
         if not name or any(ch.isspace() for ch in name):
             raise ValueError("اسم الهيدر غير صالح")
-        if any(ch in name for ch in "\\r\\n:") or any(ch in value for ch in "\\r\\n"):
+        if any(ch in name for ch in "\r\n:") or any(ch in value for ch in "\r\n"):
             raise ValueError("الهيدر يحتوي على محارف غير مسموحة")
         result[name] = value
     return result
@@ -262,7 +262,7 @@ async def receive_source_headers(update: Update, context: ContextTypes.DEFAULT_T
     try:
         headers = {} if raw == "/skip_headers" else parse_headers(raw)
     except ValueError as exc:
-        await update.message.reply_text(f"❌ {exc}\\nأعد إرسال هيدرات هذا السيرفر.")
+        await update.message.reply_text(f"❌ {exc}\nأعد إرسال هيدرات هذا السيرفر.")
         return WAIT_SOURCE_HEADERS
     context.user_data["source_headers"][index] = headers
     index += 1
