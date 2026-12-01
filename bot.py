@@ -30,6 +30,8 @@ AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "128k")
 FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "veryfast")
 RETRY_DELAY = max(3, int(os.getenv("RETRY_DELAY", "8")))
 LOGO_WIDTH = max(40, int(os.getenv("LOGO_WIDTH", "150")))
+LOGO_OPACITY = min(1.0, max(0.1, float(os.getenv("LOGO_OPACITY", "1.0"))))
+OVERLAY_FONT = os.getenv("OVERLAY_FONT", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
 MAX_SOURCES = max(1, int(os.getenv("MAX_SOURCES", "10")))
 
 logging.basicConfig(
@@ -39,7 +41,7 @@ logging.basicConfig(
 logger = logging.getLogger("moud_stream_bot")
 
 # حالات المحادثة
-WAIT_STREAM_KEY, WAIT_SOURCES, WAIT_LOGO, CONFIRM = range(4)
+WAIT_STREAM_KEY, WAIT_SOURCES, WAIT_SOURCE_HEADERS, WAIT_LOGO, WAIT_LOGO_POSITION, WAIT_LOGO_SIZE, WAIT_LOGO_OPACITY, WAIT_BOTTOM_TEXT, WAIT_TICKER, CONFIRM = range(10)
 
 # تخزين عمليات البث في الذاكرة (لكل مستخدم)
 active_streams: dict[int, dict] = {}
@@ -78,6 +80,24 @@ def parse_sources(text: str) -> tuple[list[str], list[str]]:
     return valid[:MAX_SOURCES], invalid
 
 
+def parse_headers(text: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if ":" not in line:
+            raise ValueError("كل هيدر يجب أن يكون بالشكل Name: value")
+        name, value = line.split(":", 1)
+        name, value = name.strip(), value.strip()
+        if not name or any(ch.isspace() for ch in name):
+            raise ValueError("اسم الهيدر غير صالح")
+        if any(ch in name for ch in "\\r\\n:") or any(ch in value for ch in "\\r\\n"):
+            raise ValueError("الهيدر يحتوي على محارف غير مسموحة")
+        result[name] = value
+    return result
+
+
 def cleanup_temp_file(path: str | None) -> None:
     if path:
         try:
@@ -88,59 +108,67 @@ def cleanup_temp_file(path: str | None) -> None:
             logger.warning("Could not remove temporary file: %s", path)
 
 
-def build_ffmpeg_command(source: str, target: str, logo_path: str | None) -> list[str]:
+def build_ffmpeg_command(source: str, target: str, logo_path: str | None,
+                         source_headers: dict[str, str] | None = None,
+                         logo_position: str = "top_right", logo_width: int = LOGO_WIDTH,
+                         logo_opacity: float = LOGO_OPACITY, bottom_text: str = "",
+                         ticker_text: str = "") -> list[str]:
+    """Build an FFmpeg command with optional logo, lower-third and scrolling ticker."""
     cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning"]
-
-    # خيارات إعادة الاتصال لمصادر HTTP/HTTPS مثل HLS وDASH وTS عبر HTTP
-    if urlparse(source).scheme.lower() in {"http", "https"}:
-        cmd += [
-            "-rw_timeout", "15000000",
-            "-reconnect", "1",
-            "-reconnect_streamed", "1",
-            "-reconnect_delay_max", "10",
-        ]
-
-    # الملفات المسجلة تُقرأ بسرعة الوقت الحقيقي؛ البث الحي لا يحتاج -re
+    source_scheme = urlparse(source).scheme.lower()
+    if source_scheme in {"http", "https"}:
+        cmd += ["-rw_timeout", "20000000", "-reconnect", "1",
+                "-reconnect_streamed", "1", "-reconnect_delay_max", "10"]
+        if source_headers:
+            header_block = "".join(f"{name}: {value}\\r\\n" for name, value in source_headers.items())
+            cmd += ["-headers", header_block]
+    elif source_headers:
+        logger.warning("Custom HTTP headers ignored for non-HTTP source protocol: %s", source_scheme)
     ext = Path(urlparse(source).path).suffix.lower().lstrip(".")
     if ext in STATIC_FILE_EXTENSIONS:
         cmd += ["-re"]
-
     cmd += ["-i", source]
-
     if logo_path:
-        # الشعار في أعلى يمين الصورة، بعرض ثابت مع الحفاظ على النسبة
         cmd += ["-loop", "1", "-framerate", "25", "-i", logo_path]
-        cmd += [
-            "-filter_complex",
-            f"[1:v]scale={LOGO_WIDTH}:-1[logo];[0:v][logo]overlay=W-w-24:24:format=auto[v]",
-            "-map", "[v]",
-            "-map", "0:a:0?",
-        ]
+
+    filters = []
+    current = "0:v:0"
+    if logo_path:
+        positions = {
+            "top_right": "W-w-24:24", "top_left": "24:24",
+            "bottom_right": "W-w-24:H-h-24", "bottom_left": "24:H-h-24",
+            "center": "(W-w)/2:(H-h)/2"
+        }
+        xy = positions.get(logo_position, positions["top_right"])
+        filters.append(f"[1:v]format=rgba,colorchannelmixer=aa={logo_opacity:.2f},scale={logo_width}:-1[logo]")
+        filters.append(f"[{current}][logo]overlay={xy}:format=auto[vlogo]")
+        current = "vlogo"
+
+    if bottom_text.strip():
+        safe_text = bottom_text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%").replace(",", "\\,").replace(";", "\\;").replace("[", "\\[").replace("]", "\\]")
+        filters.append(f"[{current}]drawtext=fontfile='{OVERLAY_FONT}':text='{safe_text}':fontcolor=white:fontsize=26:box=1:boxcolor=0x071A30CC:boxborderw=14:x=(w-text_w)/2:y=h-text_h-35:fix_bounds=1[vtext]")
+        current = "vtext"
+    if ticker_text.strip():
+        safe_ticker = ticker_text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%").replace(",", "\\,").replace(";", "\\;").replace("[", "\\[").replace("]", "\\]")
+        filters.append(f"[{current}]drawtext=fontfile='{OVERLAY_FONT}':text='{safe_ticker}':fontcolor=white:fontsize=23:box=1:boxcolor=0xD32F2FCC:boxborderw=10:x=w-mod(t*120\\,w+text_w):y=h-text_h-8:fix_bounds=1[vout]")
+        current = "vout"
+
+    if filters:
+        cmd += ["-filter_complex", ";".join(filters), "-map", f"[{current}]", "-map", "0:a:0?"]
     else:
         cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
-
-    cmd += [
-        "-c:v", "libx264",
-        "-preset", FFMPEG_PRESET,
-        "-tune", "zerolatency",
-        "-b:v", VIDEO_BITRATE,
-        "-maxrate", VIDEO_BITRATE,
-        "-bufsize", "5000k",
-        "-pix_fmt", "yuv420p",
-        "-g", "50",
-        "-c:a", "aac",
-        "-b:a", AUDIO_BITRATE,
-        "-ar", "44100",
-        "-ac", "2",
-        "-max_muxing_queue_size", "1024",
-        "-f", "flv",
-        target,
-    ]
+    cmd += ["-c:v", "libx264", "-preset", FFMPEG_PRESET, "-tune", "zerolatency",
+            "-b:v", VIDEO_BITRATE, "-maxrate", VIDEO_BITRATE, "-bufsize", "5000k",
+            "-pix_fmt", "yuv420p", "-g", "50", "-c:a", "aac", "-b:a", AUDIO_BITRATE,
+            "-ar", "44100", "-ac", "2", "-max_muxing_queue_size", "1024", "-f", "flv", target]
     return cmd
 
 
-def start_ffmpeg(source: str, target: str, logo_path: str | None, log_path: str):
-    cmd = build_ffmpeg_command(source, target, logo_path)
+def start_ffmpeg(source: str, target: str, logo_path: str | None, log_path: str, settings: dict, source_headers: dict[str, str] | None = None):
+    cmd = build_ffmpeg_command(source, target, logo_path, source_headers,
+        settings.get("logo_position", "top_right"), settings.get("logo_width", LOGO_WIDTH),
+        settings.get("logo_opacity", LOGO_OPACITY), settings.get("bottom_text", ""),
+        settings.get("ticker_text", ""))
     with open(log_path, "a", encoding="utf-8", errors="replace") as log_file:
         log_file.write(f"\n\n===== {datetime.now().isoformat()} | SOURCE: {source} =====\n")
         log_file.flush()
@@ -167,7 +195,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/stop - إيقاف البث\n"
         "/status - حالة البث\n"
         "/cancel - إلغاء الإعداد الحالي\n\n"
-        "يمكنك إدخال عدة روابط احتياطية، رابطاً في كل سطر، وإرسال شعار اختياري."
+        "يمكنك إدخال عدة روابط احتياطية مع هيدرات مستقلة لكل سيرفر، وإرسال شعار اختياري."
     )
 
 
@@ -209,11 +237,46 @@ async def receive_sources(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return WAIT_SOURCES
 
     context.user_data["sources"] = sources
-    invalid_note = f"\n\nتم تجاهل {len(invalid)} رابط غير صالح." if invalid else ""
+    context.user_data["source_headers"] = [{} for _ in sources]
+    context.user_data["header_index"] = 0
+    invalid_note = f"\\n\\nتم تجاهل {len(invalid)} رابط غير صالح." if invalid else ""
     await update.message.reply_text(
-        f"✅ تم قبول {len(sources)} مصدر/مصادر.{invalid_note}\n\n"
-        "🖼️ أرسل صورة الشعار كصورة أو كملف PNG/JPG،\n"
-        "أو أرسل /skip_logo للمتابعة بدون شعار."
+        f"✅ تم قبول {len(sources)} مصدر/مصادر.{invalid_note}\\n\\n"
+        f"🔐 هيدرات السيرفر 1 من {len(sources)}\\n"
+        "أرسل كل هيدر في سطر بصيغة Name: value، مثال:\\n"
+        "User-Agent: Mozilla/5.0\\nReferer: https://example.com/\\n"
+        "Origin: https://example.com\\nCookie: session=...\\n"
+        "Authorization: Bearer ...\\n\\n"
+        "إذا لا يحتاج هذا السيرفر هيدرات أرسل /skip_headers."
+    )
+    return WAIT_SOURCE_HEADERS
+
+
+async def receive_source_headers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    index = context.user_data.get("header_index", 0)
+    sources = context.user_data.get("sources", [])
+    if index >= len(sources):
+        await update.message.reply_text("❌ حدث خطأ في ترتيب السيرفرات. أرسل /cancel ثم ابدأ من جديد.")
+        return ConversationHandler.END
+    raw = (update.message.text or "").strip()
+    try:
+        headers = {} if raw == "/skip_headers" else parse_headers(raw)
+    except ValueError as exc:
+        await update.message.reply_text(f"❌ {exc}\\nأعد إرسال هيدرات هذا السيرفر.")
+        return WAIT_SOURCE_HEADERS
+    context.user_data["source_headers"][index] = headers
+    index += 1
+    context.user_data["header_index"] = index
+    if index < len(sources):
+        await update.message.reply_text(
+            f"✅ تم حفظ هيدرات السيرفر {index} دون عرض قيمها.\\n\\n"
+            f"🔐 هيدرات السيرفر {index + 1} من {len(sources)}\\n"
+            "أرسل الهيدرات بصيغة Name: value، أو /skip_headers إذا لا يحتاجها."
+        )
+        return WAIT_SOURCE_HEADERS
+    await update.message.reply_text(
+        "✅ اكتمل إعداد هيدرات جميع السيرفرات.\\n\\n"
+        "🖼️ أرسل صورة الشعار أو ملف PNG/JPG، أو /skip_logo للمتابعة بدون شعار."
     )
     return WAIT_LOGO
 
@@ -236,8 +299,8 @@ async def receive_logo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         os.close(fd)
         await telegram_file.download_to_drive(custom_path=logo_path)
         context.user_data["logo_path"] = logo_path
-        await show_confirmation(message, context)
-        return CONFIRM
+        await ask_logo_position(message)
+        return WAIT_LOGO_POSITION
     except Exception:
         logger.exception("Logo download failed")
         await message.reply_text("❌ تعذر تحميل الشعار. حاول إرسال صورة أخرى أو استخدم /skip_logo.")
@@ -246,6 +309,79 @@ async def receive_logo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def skip_logo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["logo_path"] = None
+    await ask_logo_position(update.message)
+    return WAIT_LOGO_POSITION
+
+
+async def ask_logo_position(message):
+    await message.reply_text("📍 اختر مكان الشعار بإرسال رقم:\n1 أعلى اليمين\n2 أعلى اليسار\n3 أسفل اليمين\n4 أسفل اليسار\n5 الوسط\nأرسل 1 إلى 5. إذا لم تضف شعاراً أرسل 1 للمتابعة.")
+
+
+async def receive_logo_position(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    choices = {"1": "top_right", "2": "top_left", "3": "bottom_right", "4": "bottom_left", "5": "center"}
+    value = (update.message.text or "").strip()
+    if value not in choices:
+        await update.message.reply_text("❌ أرسل رقماً من 1 إلى 5.")
+        return WAIT_LOGO_POSITION
+    context.user_data["logo_position"] = choices[value]
+    await update.message.reply_text("📏 أرسل عرض الشعار بالبكسل (مثلاً 150). الحد من 40 إلى 500.")
+    return WAIT_LOGO_SIZE
+
+
+async def receive_logo_size(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        width = int((update.message.text or "").strip())
+        if not 40 <= width <= 500:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("❌ أدخل رقماً صحيحاً بين 40 و500.")
+        return WAIT_LOGO_SIZE
+    context.user_data["logo_width"] = width
+    await update.message.reply_text("🌫 أرسل شفافية الشعار من 10 إلى 100 (مثلاً 100).")
+    return WAIT_LOGO_OPACITY
+
+
+async def receive_logo_opacity(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        opacity = int((update.message.text or "").strip())
+        if not 10 <= opacity <= 100:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("❌ أدخل نسبة بين 10 و100.")
+        return WAIT_LOGO_OPACITY
+    context.user_data["logo_opacity"] = opacity / 100
+    await update.message.reply_text("📝 أرسل النص الثابت الذي تريد ظهوره أسفل الفيديو، أو /skip_text لتخطيه.")
+    return WAIT_BOTTOM_TEXT
+
+
+async def receive_bottom_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (update.message.text or "").strip()
+    if len(text) > 180:
+        await update.message.reply_text("❌ الحد الأقصى للنص الثابت 180 حرفاً.")
+        return WAIT_BOTTOM_TEXT
+    context.user_data["bottom_text"] = text
+    await update.message.reply_text("📢 أرسل نص الشريط الإخباري المتحرك، أو /skip_ticker لتخطيه.")
+    return WAIT_TICKER
+
+
+async def skip_bottom_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["bottom_text"] = ""
+    await update.message.reply_text("📢 أرسل نص الشريط الإخباري المتحرك، أو /skip_ticker لتخطيه.")
+    return WAIT_TICKER
+
+
+async def receive_ticker(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (update.message.text or "").strip()
+    if len(text) > 220:
+        await update.message.reply_text("❌ الحد الأقصى للشريط المتحرك 220 حرفاً.")
+        return WAIT_TICKER
+    context.user_data["ticker_text"] = text
+    await show_confirmation(update.message, context)
+    return CONFIRM
+
+
+async def skip_ticker(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["ticker_text"] = ""
     await show_confirmation(update.message, context)
     return CONFIRM
 
@@ -266,7 +402,12 @@ async def show_confirmation(message, context: ContextTypes.DEFAULT_TYPE):
         "📋 تأكيد إعداد البث\n\n"
         f"🔑 المفتاح: {key[:5]}…{key[-4:]}\n"
         f"📡 عدد المصادر: {len(sources)}\n"
-        f"🖼️ إضافة شعار: {logo}\n\n"
+        f"🖼️ إضافة شعار: {logo}\n"
+        f"📍 موضع الشعار: {context.user_data.get('logo_position', 'top_right')}\n"
+        f"📏 عرض الشعار: {context.user_data.get('logo_width', LOGO_WIDTH)}px\n"
+        f"🌫 الشفافية: {int(context.user_data.get('logo_opacity', LOGO_OPACITY)*100)}%\n"
+        f"📝 النص السفلي: {'مفعّل' if context.user_data.get('bottom_text') else 'لا'}\n"
+        f"📢 الشريط المتحرك: {'مفعّل' if context.user_data.get('ticker_text') else 'لا'}\n\n"
         + "\n".join(source_lines)
         + "\n\nهل تريد بدء البث؟",
         reply_markup=keyboard,
@@ -303,10 +444,15 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "proc": None,
         "started": datetime.now(),
         "sources": sources,
+        "source_headers": context.user_data.get("source_headers", [{} for _ in sources]),
         "source_index": 0,
         "current_source": None,
         "attempts": 0,
         "logo_path": logo_path,
+        "settings": {k: context.user_data.get(k, default) for k, default in {
+            "logo_position": "top_right", "logo_width": LOGO_WIDTH,
+            "logo_opacity": LOGO_OPACITY, "bottom_text": "", "ticker_text": ""
+        }.items()},
         "target": target,
         "log": log_path,
         "chat_id": query.message.chat_id,
@@ -335,7 +481,7 @@ async def _watch_stream(user_id: int, data: dict, context: ContextTypes.DEFAULT_
             attempt = data["attempts"]
 
             try:
-                proc = start_ffmpeg(source, data["target"], data["logo_path"], data["log"])
+                proc = start_ffmpeg(source, data["target"], data["logo_path"], data["log"], data.get("settings", {}), data.get("source_headers", [{} for _ in sources])[index])
                 data["proc"] = proc
                 logger.info("Started FFmpeg for user %s, source %s, attempt %s", user_id, index + 1, attempt)
                 return_code = await asyncio.to_thread(proc.wait)
@@ -459,10 +605,16 @@ def main():
         states={
             WAIT_STREAM_KEY: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_key)],
             WAIT_SOURCES: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_sources)],
+            WAIT_SOURCE_HEADERS: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_source_headers), CommandHandler("skip_headers", receive_source_headers)],
             WAIT_LOGO: [
                 MessageHandler(filters.PHOTO | filters.Document.IMAGE, receive_logo),
                 CommandHandler("skip_logo", skip_logo),
             ],
+            WAIT_LOGO_POSITION: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_logo_position)],
+            WAIT_LOGO_SIZE: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_logo_size)],
+            WAIT_LOGO_OPACITY: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_logo_opacity)],
+            WAIT_BOTTOM_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_bottom_text), CommandHandler("skip_text", skip_bottom_text)],
+            WAIT_TICKER: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_ticker), CommandHandler("skip_ticker", skip_ticker)],
             CONFIRM: [CallbackQueryHandler(confirm, pattern="^(start_stream|cancel_stream)$")],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
